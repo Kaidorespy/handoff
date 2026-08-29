@@ -2,10 +2,13 @@
 
 import os
 import sys
+import subprocess
 import threading
+import queue
+import json
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 try:
@@ -20,8 +23,21 @@ try:
 except ImportError:
     HAS_REQUESTS = False
 
+try:
+    import keyring
+    HAS_KEYRING = True
+except ImportError:
+    HAS_KEYRING = False
+
 OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_OLLAMA_MODEL = "qwen3-coder:480b-cloud"  # Ollama cloud model, change via Model button
+APP_VERSION = "2.0-dev"
+KEYRING_SERVICE = "Handoff"
+KEYRING_USERNAME = "anthropic_api_key"
+CLOUD_MODELS = {
+    "haiku": "claude-haiku-4-5-20251001",
+    "sonnet": "claude-sonnet-5",
+}
 
 # === Theme: Soft lavender on dark ===
 COLORS = {
@@ -42,6 +58,54 @@ CONFIG_PATH = Path.home() / ".handoff_config"
 OLLAMA_MODEL_PATH = Path.home() / ".handoff_ollama_model"
 HANDOFF_DIR = Path.home() / "Downloads" / "handoffs"
 SHIPS_LOG = Path.home() / "ships-log.md"
+SETTINGS_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Handoff" / "settings.json"
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {}
+
+
+def save_settings(settings):
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = SETTINGS_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    os.replace(temporary, SETTINGS_PATH)
+
+
+def strip_save_notice(text):
+    marker = "\n\n---\n✓ Auto-saved to ships-log.md"
+    return text.split(marker, 1)[0]
+
+
+def build_prompt(conversation, last_task="", working_directory="", touched_files="",
+                 last_error="", previous_handoff=""):
+    """Combine the transcript and explicit recovery context."""
+    prompt = f"Here's the conversation to summarize:\n\n{conversation}"
+    if last_task:
+        prompt += f"\n\nIMPORTANT - The user was literally stopped mid-task on: {last_task}"
+    if working_directory:
+        prompt += f"\n\nWorking directory: {working_directory}"
+    if touched_files:
+        prompt += f"\n\nRecently touched files: {touched_files}"
+    if last_error:
+        prompt += f"\n\nLast error/output before stopping:\n```\n{last_error}\n```"
+    if previous_handoff:
+        prompt += f"\n\nThis continues from a previous handoff: {previous_handoff}"
+    return prompt
+
+
+def reveal_file(path):
+    """Reveal an exported handoff using the current platform's file manager."""
+    path = Path(path)
+    if sys.platform == "win32":
+        subprocess.Popen(["explorer", "/select,", str(path)])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path.parent)])
 
 SYSTEM_PROMPT = """You are a technical summarizer. Given a conversation transcript between a user and Claude, extract:
 
@@ -82,6 +146,12 @@ If the user provides a "stopped mid-task on" note, add it prominently at the top
 ```
 This is the most important pickup point for the next instance.
 
+If the user provides a working directory, add it immediately after Stopped Mid-Task:
+```
+### Working Directory
+- `C:\\path\\to\\project`
+```
+
 If the user provides "recently touched files", add them right after Stopped Mid-Task (or at the top if no mid-task):
 ```
 ### Recently Touched
@@ -107,17 +177,20 @@ class HandoffApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Handoff")
-        self.geometry("720x700")
+        self.title(f"Handoff {APP_VERSION}")
+        self.geometry("760x760")
         self.configure(fg_color=COLORS["bg"])
-        self.minsize(600, 600)
+        self.minsize(650, 650)
 
+        self.settings = load_settings()
+        self.result_queue = queue.Queue()
         self.api_key = self.load_api_key()
         self.ollama_model = self.load_ollama_model()
 
         HANDOFF_DIR.mkdir(parents=True, exist_ok=True)
 
         self.setup_ui()
+        self.after(50, self.process_results)
 
     def load_ollama_model(self) -> str:
         """Load Ollama model from config or return default."""
@@ -131,7 +204,9 @@ class HandoffApp(ctk.CTk):
         self.ollama_model = model
 
     def load_api_key(self) -> str:
-        """Load API key from env, keywallet, or config file."""
+        """Load API key from env, KeyWallet, OS credential storage, or legacy config."""
+        self._migrate_legacy_api_key()
+
         # Try environment first
         key = os.environ.get("ANTHROPIC_API_KEY", "")
         if key:
@@ -149,15 +224,37 @@ class HandoffApp(ctk.CTk):
             except:
                 pass
 
-        # Try config file (legacy)
-        if CONFIG_PATH.exists():
-            return CONFIG_PATH.read_text().strip()
+        if HAS_KEYRING:
+            try:
+                key = keyring.get_password(KEYRING_SERVICE, KEYRING_USERNAME) or ""
+                if key:
+                    return key
+            except Exception:
+                pass
 
         return ""
 
+    def _migrate_legacy_api_key(self):
+        """Move a legacy plaintext key into secure storage before normal lookup."""
+        if not CONFIG_PATH.exists() or not HAS_KEYRING:
+            return
+        try:
+            legacy_key = CONFIG_PATH.read_text(encoding="utf-8").strip()
+            secure_key = keyring.get_password(KEYRING_SERVICE, KEYRING_USERNAME)
+            if not secure_key and legacy_key:
+                keyring.set_password(KEYRING_SERVICE, KEYRING_USERNAME, legacy_key)
+                secure_key = keyring.get_password(KEYRING_SERVICE, KEYRING_USERNAME)
+            if secure_key:
+                CONFIG_PATH.unlink()
+        except Exception:
+            # Keep the legacy file intact if secure storage cannot confirm the key.
+            return
+
     def save_api_key(self, key: str):
-        """Save API key to config file."""
-        CONFIG_PATH.write_text(key)
+        """Save API key to operating-system credential storage."""
+        if not HAS_KEYRING:
+            raise RuntimeError("Secure credential storage is unavailable. Install the keyring package.")
+        keyring.set_password(KEYRING_SERVICE, KEYRING_USERNAME, key)
         self.api_key = key
 
     def setup_ui(self):
@@ -241,6 +338,34 @@ class HandoffApp(ctk.CTk):
             placeholder_text="e.g. editing audiofy/ui.py line 47"
         )
         self.last_task.pack(fill="x", padx=0, pady=(2, 6))
+
+        # Working directory
+        ctk.CTkLabel(
+            context_frame, text="Working directory:",
+            font=ctk.CTkFont(size=11),
+            text_color=COLORS["text_dim"]
+        ).pack(anchor="w", padx=5)
+
+        directory_frame = ctk.CTkFrame(context_frame, fg_color="transparent")
+        directory_frame.pack(fill="x", pady=(2, 6))
+        self.working_directory = ctk.CTkEntry(
+            directory_frame,
+            fg_color=COLORS["bg"],
+            text_color=COLORS["text"],
+            border_color=COLORS["border"],
+            placeholder_text="e.g. C:\\Users\\Casey\\Projects\\my-app"
+        )
+        self.working_directory.pack(side="left", fill="x", expand=True)
+        remembered_directory = self.settings.get("working_directory", "")
+        if remembered_directory:
+            self.working_directory.insert(0, remembered_directory)
+        ctk.CTkButton(
+            directory_frame, text="Browse", width=65,
+            fg_color=COLORS["surface_hover"],
+            hover_color=COLORS["border"],
+            text_color=COLORS["text"],
+            command=self.choose_working_directory
+        ).pack(side="right", padx=(6, 0))
 
         # Recently touched files
         ctk.CTkLabel(
@@ -440,8 +565,23 @@ class HandoffApp(ctk.CTk):
         )
         key = dialog.get_input()
         if key and key.strip():
-            self.save_api_key(key.strip())
-            self.update_key_status()
+            try:
+                self.save_api_key(key.strip())
+                self.update_key_status()
+            except Exception as error:
+                messagebox.showerror("Handoff", f"Could not save the API key securely:\n\n{error}")
+
+    def choose_working_directory(self):
+        """Choose and remember the project directory represented by this handoff."""
+        initial = self.working_directory.get().strip()
+        if not Path(initial).is_dir():
+            initial = str(Path.home())
+        directory = filedialog.askdirectory(title="Choose the working directory", initialdir=initial)
+        if directory:
+            self.working_directory.delete(0, "end")
+            self.working_directory.insert(0, directory)
+            self.settings["working_directory"] = directory
+            save_settings(self.settings)
 
     def clear_input(self):
         self.input_text.delete("1.0", "end")
@@ -451,7 +591,7 @@ class HandoffApp(ctk.CTk):
         self.link_previous_var.set(False)
 
     def copy_output(self):
-        text = self.output_text.get("1.0", "end-1c")
+        text = strip_save_notice(self.output_text.get("1.0", "end-1c"))
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)
@@ -477,9 +617,14 @@ class HandoffApp(ctk.CTk):
             return
 
         last_task = self.last_task.get().strip()
+        working_directory = self.working_directory.get().strip()
         touched_files = self.touched_files.get().strip()
         last_error = self.last_error.get("1.0", "end-1c").strip()
         link_previous = self.link_previous_var.get()
+        cloud_model = self.model_var.get()
+        if working_directory:
+            self.settings["working_directory"] = working_directory
+            save_settings(self.settings)
 
         self.generate_btn.configure(state="disabled", text="Generating...")
         self.output_text.delete("1.0", "end")
@@ -487,37 +632,43 @@ class HandoffApp(ctk.CTk):
 
         def do_generate():
             try:
-                prompt = f"Here's the conversation to summarize:\n\n{conversation}"
-                if last_task:
-                    prompt += f"\n\nIMPORTANT - The user was literally stopped mid-task on: {last_task}"
-                if touched_files:
-                    prompt += f"\n\nRecently touched files: {touched_files}"
-                if last_error:
-                    prompt += f"\n\nLast error/output before stopping:\n```\n{last_error}\n```"
-                if link_previous:
-                    prev = self.get_previous_handoff()
-                    if prev:
-                        prompt += f"\n\nThis continues from a previous handoff: {prev}"
+                previous = self.get_previous_handoff() if link_previous else ""
+                prompt = build_prompt(
+                    conversation, last_task, working_directory, touched_files, last_error, previous
+                )
 
                 if use_local:
                     # Use Ollama
                     summary = self._generate_ollama(prompt)
                 else:
                     # Use Claude API
-                    summary = self._generate_claude(prompt)
+                    summary = self._generate_claude(prompt, cloud_model)
 
-                self.after(0, lambda s=summary: self.show_result(s))
+                self.result_queue.put(("result", summary))
 
             except Exception as e:
-                err_msg = str(e)
-                self.after(0, lambda msg=err_msg: self.show_error(msg))
+                self.result_queue.put(("error", str(e)))
 
         threading.Thread(target=do_generate, daemon=True).start()
 
-    def _generate_claude(self, prompt: str) -> str:
+    def process_results(self):
+        """Apply worker results from CustomTkinter's main thread."""
+        try:
+            while True:
+                kind, payload = self.result_queue.get_nowait()
+                if kind == "result":
+                    self.show_result(payload)
+                else:
+                    self.show_error(payload)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(50, self.process_results)
+
+    def _generate_claude(self, prompt: str, model_choice: str) -> str:
         """Generate using Claude API."""
         client = anthropic.Anthropic(api_key=self.api_key)
-        model = "claude-sonnet-4-5-20250929" if self.model_var.get() == "sonnet" else "claude-haiku-4-5-20251001"
+        model = CLOUD_MODELS.get(model_choice, CLOUD_MODELS["haiku"])
 
         response = client.messages.create(
             model=model,
@@ -569,10 +720,12 @@ class HandoffApp(ctk.CTk):
         self.save_btn.configure(state="normal")
 
         # Auto-append to ships log
-        self.append_to_ships_log(summary)
-
-        # Show auto-save confirmation
-        self.output_text.insert("end", f"\n\n---\n✓ Auto-saved to ships-log.md")
+        try:
+            self.append_to_ships_log(summary)
+            notice = "✓ Auto-saved to ships-log.md"
+        except OSError as error:
+            notice = f"Could not update ships-log.md: {error}"
+        self.output_text.insert("end", f"\n\n---\n{notice}")
 
     def get_previous_handoff(self) -> str:
         """Get reference to the most recent handoff from ships log."""
@@ -617,13 +770,9 @@ class HandoffApp(ctk.CTk):
         self.generate_btn.configure(state="normal", text="Generate Handoff")
 
     def save_handoff(self):
-        text = self.output_text.get("1.0", "end-1c")
+        text = strip_save_notice(self.output_text.get("1.0", "end-1c"))
         if not text:
             return
-
-        # Remove the auto-save notice if present
-        if "✓ Auto-saved to ships-log.md" in text:
-            text = text.split("\n\n---\n✓ Auto-saved")[0]
 
         # Prompt for optional name
         dialog = ctk.CTkInputDialog(
@@ -637,7 +786,6 @@ class HandoffApp(ctk.CTk):
             return
 
         from datetime import datetime
-        import subprocess
         import re
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -660,8 +808,7 @@ class HandoffApp(ctk.CTk):
         self.output_text.insert("1.0", f"✓ Saved to:\n{path}")
         self.save_btn.configure(state="disabled", text="Export Copy")
 
-        # Open explorer to the file
-        subprocess.Popen(['explorer', '/select,', str(path)])
+        reveal_file(path)
 
 
 def main():
